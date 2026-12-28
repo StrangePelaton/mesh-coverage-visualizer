@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Ryan Close
+#
+# Mesh Coverage Visualizer. Copy .env.example to .env and edit before starting.
+
+services:
+  # Public web front end. Attached only to the coverage network, so it can
+  # reach the aggregator but never MeshMonitor or your LAN services.
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: mesh-coverage-nginx
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    ports:
+      # Local testing only. Bound to loopback, not published on the LAN.
+      - "127.0.0.1:${LOCAL_PORT:-8088}:80"
+    environment:
+      SITE_TITLE: ${SITE_TITLE:-Mesh Coverage Visualizer}
+      MAP_CENTER_LAT: ${MAP_CENTER_LAT:-39.8283}
+      MAP_CENTER_LON: ${MAP_CENTER_LON:--98.5795}
+      MAP_ZOOM: ${MAP_ZOOM:-4}
+    volumes:
+      - ./coverage.html:/usr/share/nginx/html/coverage.html:ro
+      - ./vendor:/usr/share/nginx/html/vendor:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./99-coverage-config.sh:/opt/mesh-coverage/99-coverage-config.sh:ro
+    # Generate config.js, then hand off to the stock nginx entrypoint.
+    # (Run via sh so it works even if the executable bit was lost on checkout.)
+    entrypoint: ["/bin/sh", "-c", "sh /opt/mesh-coverage/99-coverage-config.sh && exec /docker-entrypoint.sh nginx -g 'daemon off;'"]
+    depends_on:
+      - aggregator
+    networks:
+      - coverage
+
+  # Stateless grid builder. Reads MeshMonitor over its Docker network and
+  # serves only anonymized cells (bounds + median SNR) to nginx.
+  aggregator:
+    image: python:3.12-alpine
+    container_name: mesh-coverage-aggregator
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    command: ["python3", "-u", "/app/aggregator.py"]
+    environment:
+      MESHMONITOR_URL: ${MESHMONITOR_URL:-http://meshmonitor:3001}
+      DISPLAY_DAYS: ${DISPLAY_DAYS:-30}
+      CELL_METERS: ${CELL_METERS:-500}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-15}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./aggregator.py:/app/aggregator.py:ro
+    networks:
+      - coverage
+      - meshmonitor
+
+  # Permanent named Cloudflare Tunnel. In Cloudflare Zero Trust, point the
+  # public hostname ONLY at http://nginx:80.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: mesh-coverage-cloudflared
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - nginx
+    networks:
+      - coverage
+
+  # Optional free Quick Tunnel for testing (random trycloudflare.com URL):
+  #   docker compose --profile quick up -d
+  #   docker compose logs quick-tunnel   (look for the https://...trycloudflare.com URL)
+  quick-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: mesh-coverage-quick-tunnel
+    profiles: ["quick"]
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    command: tunnel --no-autoupdate --url http://nginx:80
+    depends_on:
+      - nginx
+    networks:
+      - coverage
+
+networks:
+  coverage:
+    driver: bridge
+  meshmonitor:
+    external: true
+    name: ${MESHMONITOR_NETWORK:-meshmonitor_default}
