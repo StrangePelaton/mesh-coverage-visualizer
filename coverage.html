@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later | Copyright (C) 2026 Ryan Close -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>Mesh Coverage Visualizer</title>
+  <link rel="stylesheet" href="/vendor/leaflet/leaflet.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: system-ui, sans-serif; }
+    #map { position: absolute; inset: 0; }
+    .panel {
+      position: absolute; z-index: 1000; left: 12px; bottom: 18px;
+      background: rgba(20, 22, 26, 0.88); color: #f2f2f2;
+      padding: 10px 12px; border-radius: 8px; min-width: 190px;
+      box-shadow: 0 2px 10px rgba(0,0,0,.35); font-size: 13px; line-height: 1.35;
+    }
+    .panel h1 { font-size: 15px; margin: 0 0 6px; font-weight: 650; }
+    .muted { color: #c5c9d1; }
+    .legend { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+    .swatch { width: 14px; height: 14px; border-radius: 2px; border: 1px solid rgba(255,255,255,.35); display: inline-block; }
+    .status { margin-top: 6px; }
+    .leaflet-control-layers { font-size: 13px; }
+    /* Layer switcher icon as an inline SVG, so no binary image files are needed. */
+    .leaflet-control-layers-toggle {
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='36' viewBox='0 0 36 36'%3E%3Cpath fill='%23333' d='M18 6 5 13l13 7 13-7z'/%3E%3Cpath fill='%23333' opacity='.7' d='M5 18l13 7 13-7-2.4-1.3L18 22.4 7.4 16.7z'/%3E%3Cpath fill='%23333' opacity='.5' d='M5 23l13 7 13-7-2.4-1.3L18 27.4 7.4 21.7z'/%3E%3C/svg%3E");
+      background-size: 26px 26px;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div class="panel">
+    <h1 id="siteTitle">Mesh Coverage Visualizer</h1>
+    <div class="muted"><span id="cellLabel">500</span> m grid · last <span id="daysLabel">30</span> days · precise fixes only</div>
+    <div class="legend"><span class="swatch" style="background:#22c55e"></span> Strong SNR ≥ 5 dB</div>
+    <div class="legend"><span class="swatch" style="background:#eab308"></span> Good SNR ≥ 0 dB</div>
+    <div class="legend"><span class="swatch" style="background:#f97316"></span> Fair SNR ≥ -5 dB</div>
+    <div class="legend"><span class="swatch" style="background:#ef4444"></span> Weak SNR &lt; -5 dB</div>
+    <div class="legend"><span class="swatch" style="background:#94a3b8"></span> SNR unknown</div>
+    <div class="status muted" id="status">Loading…</div>
+  </div>
+  <script src="/config.js"></script>
+  <script src="/vendor/leaflet/leaflet.js"></script>
+  <script>
+  (function () {
+    // The grid is built on the server: 30-day window, precise fixes only,
+    // 500 m squares. The browser receives only anonymized cell bounds and median SNR.
+    var CFG = window.COVERAGE_CONFIG || {};
+    var num = function (v, d) { var n = Number(v); return Number.isFinite(n) ? n : d; };
+    var CENTER = [num(CFG.centerLat, 39.8283), num(CFG.centerLon, -98.5795)];
+    var ZOOM = num(CFG.zoom, 4);
+    var TITLE = (typeof CFG.title === "string" && CFG.title.trim()) ? CFG.title.trim() : "Mesh Coverage Visualizer";
+    document.title = TITLE;
+    document.getElementById("siteTitle").textContent = TITLE;
+    var POLL_MS = 15000;
+    var API = "/api/coverage/grid";
+
+    var street = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors"
+    });
+    var topo = L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+      maxZoom: 17,
+      attribution: "Map data: &copy; OpenStreetMap contributors, SRTM | Map style: &copy; OpenTopoMap (CC-BY-SA)"
+    });
+    var satellite = L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+      maxZoom: 19,
+      attribution: "Tiles &copy; Esri"
+    });
+
+    var map = L.map("map", { center: CENTER, zoom: ZOOM, layers: [street] });
+    L.control.layers({
+      "Street": street,
+      "Topographic": topo,
+      "Satellite": satellite
+    }, null, { collapsed: false, position: "topright" }).addTo(map);
+
+    var gridLayer = L.layerGroup().addTo(map);
+    var timer = null;
+
+    function status(text) {
+      document.getElementById("status").textContent = text;
+    }
+
+    function colorFor(snr) {
+      if (snr == null || !Number.isFinite(snr)) return "#94a3b8";
+      if (snr >= 5) return "#22c55e";
+      if (snr >= 0) return "#eab308";
+      if (snr >= -5) return "#f97316";
+      return "#ef4444";
+    }
+
+    function render(cells) {
+      gridLayer.clearLayers();
+      cells.forEach(function (cell) {
+        if (![cell.south, cell.north, cell.west, cell.east].every(Number.isFinite)) return;
+        var rect = L.rectangle([[cell.south, cell.west], [cell.north, cell.east]], {
+          color: colorFor(cell.medianSnr),
+          weight: 1,
+          fillColor: colorFor(cell.medianSnr),
+          fillOpacity: 0.45
+        });
+        var snrText = cell.medianSnr == null ? "unknown" : Number(cell.medianSnr).toFixed(1) + " dB";
+        rect.bindPopup("Median SNR: " + snrText);
+        rect.addTo(gridLayer);
+      });
+    }
+
+    async function refresh() {
+      try {
+        var res = await fetch(API, { headers: { "Accept": "application/json" }, cache: "no-store" });
+        if (!res.ok) throw new Error("Coverage request failed (" + res.status + ")");
+        var body = await res.json();
+        var cells = Array.isArray(body.cells) ? body.cells : [];
+        if (body.displayDays) document.getElementById("daysLabel").textContent = String(body.displayDays);
+        if (body.cellMeters) document.getElementById("cellLabel").textContent = String(body.cellMeters);
+        render(cells);
+        var when = body.updatedAt ? new Date(body.updatedAt) : new Date();
+        status(cells.length + " squares · updated " + when.toLocaleTimeString());
+      } catch (err) {
+        status(err && err.message ? err.message : "Could not load coverage");
+      }
+    }
+
+    refresh();
+    timer = setInterval(refresh, POLL_MS);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        if (timer) clearInterval(timer);
+        timer = null;
+      } else if (!timer) {
+        refresh();
+        timer = setInterval(refresh, POLL_MS);
+      }
+    });
+  })();
+  </script>
+</body>
+</html>
